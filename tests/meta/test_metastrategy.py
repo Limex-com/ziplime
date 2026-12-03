@@ -9,7 +9,8 @@ exists. What is pinned here:
 * the syntax from the design (``context.order(context.strategy1.portfolio, ...)``) works;
 * a parameter grid becomes a cluster of strategies that can be ranked and rotated between;
 * a grid key the strategy's config does not have is refused rather than silently ignored;
-* a metastrategy can run metastrategies.
+* conditional orders wait until the NAV meets their price conditions;
+* only the top-level algorithm can declare strategies.
 """
 import datetime
 import json
@@ -17,6 +18,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from textwrap import dedent
 
 import numpy as np
 
@@ -24,8 +26,9 @@ from ziplime.assets.domain.asset_type import AssetType
 from ziplime.assets.entities.asset_symbol import AssetSymbol
 from ziplime.core.ingest_data import get_asset_service
 from ziplime.core.run_simulation import run_simulation
+from ziplime.exchanges.strategy_exchange import STRATEGY_VENUE
 from ziplime.finance.commission.no_commission import NoCommission
-from ziplime.meta import STRATEGY_VENUE
+from ziplime.finance.domain.order_status import OrderStatus
 from ziplime.utils.calendar_utils import get_calendar
 
 from tests.core.test_delisting import CALENDAR, END, PROJECT_ROOT, START, make_bundle
@@ -64,22 +67,20 @@ class MetastrategyTests(unittest.IsolatedAsyncioTestCase):
         await self.asset_service._asset_repository.engine.dispose()
         self._temp.cleanup()
 
-    async def simulate(self, algorithm_file: Path, config_file: Path | None = None,
-                       same_bar_execution: bool = False, stop_on_error: bool = True):
+    async def simulate(self, algorithm_file: Path, same_bar_execution: bool = False,
+                       stop_on_error: bool = True):
         return await run_simulation(
             start_date=self.start, end_date=self.end, trading_calendar=CALENDAR,
             emission_rate=datetime.timedelta(days=1), total_cash=100_000.0,
             market_data_source=make_bundle(self.rows, self.calendar), custom_data_sources=[],
-            algorithm_file=str(algorithm_file), config_file=str(config_file) if config_file else None,
+            algorithm_file=str(algorithm_file),
             stop_on_error=stop_on_error, asset_service=self.asset_service,
             equity_commission=NoCommission(), max_leverage=1.0,
             same_bar_execution=same_bar_execution, price_used_in_order_execution="close",
             print_algo=False)
 
     async def test_a_strategy_runs_exactly_as_it_would_alone(self):
-        config = self.temp / "hold.json"
-        config.write_text(json.dumps({"symbol": "JNJ", "weight": 1.0}))
-        alone = await self.simulate(FIXTURES / "hold.py", config_file=config)
+        alone = await self.simulate(FIXTURES / "hold.py")
         meta = await self.simulate(FIXTURES / "meta_lockstep.py")
 
         inside = meta.strategies["hold"]
@@ -168,13 +169,90 @@ class MetastrategyTests(unittest.IsolatedAsyncioTestCase):
         commissions = sum(o.commission for o in context.blotter.orders[STRATEGY_VENUE].values())
         self.assertGreater(commissions, 0.01 * first.amount * first.price * 0.99)
 
-    async def test_a_metastrategy_can_run_metastrategies(self):
-        result = await self.simulate(FIXTURES / "meta_nested.py")
-        self.assertEqual(result.errors, [])
-        inner = result.strategies["meta_lockstep"]
-        self.assertEqual(list(inner.strategies), ["hold"])
-        self.assertEqual(set(inner.trading_algorithm.lag), {0})
-        self.assertEqual(len(inner.strategies["hold"].perf), self.sessions)
+    async def test_conditional_strategy_orders_use_nav_on_eligible_bars(self):
+        prices = (100.0, 100.0, 130.0, 120.0)
+        self.rows = [{**row, **dict.fromkeys(("open", "high", "low", "close", "price"), price)}
+                     for row, price in zip(self.rows[:len(prices)], prices)]
+        self.end = self.rows[-1]["date"]
+        for same_bar in (False, True):
+            with self.subTest(same_bar_execution=same_bar):
+                result = await self.simulate(FIXTURES / "meta_order_styles.py", same_bar_execution=same_bar)
+                self.assertEqual(result.errors, [])
+                context = result.trading_algorithm
+                orders = context.orders
+                fills = {fill.order_id: fill for fill in context._ledger.transaction_history}
+                expected_bar = {"market": 0 if same_bar else 1, "sell_limit": 2,
+                                "buy_stop": 2, "stop_limit": 3}
+                self.assertEqual(set(fills), {orders[name].id for name in expected_bar})
+                for name, bar in expected_bar.items():
+                    fill = fills[orders[name].id]
+                    self.assertEqual(fill.dt, self.rows[bar]["date"])
+                    self.assertEqual(fill.amount, orders[name].amount)
+                self.assertGreaterEqual(fills[orders["sell_limit"].id].price, 1.10)
+                self.assertGreaterEqual(fills[orders["buy_stop"].id].price, 1.10)
+                self.assertLessEqual(fills[orders["stop_limit"].id].price, 1.12)
+                open_orders = context.get_open_orders(context.hold.asset)
+                self.assertEqual(len(open_orders), 5)
+                self.assertTrue(all(order.limit == 0.8 for order in open_orders))
+
+    async def test_repeated_rebalances_manage_one_working_order_per_strategy(self):
+        self.end = self.rows[3]["date"]
+        for same_bar in (False, True):
+            with self.subTest(same_bar_execution=same_bar):
+                result = await self.simulate(FIXTURES / "meta_rebalance_pending.py",
+                                             same_bar_execution=same_bar)
+                self.assertEqual(result.errors, [])
+                context = result.trading_algorithm
+                orders = context.open_by_call
+                first, = orders["first"]
+                self.assertEqual(orders["repeated"], [first])
+
+                new_weight, = orders["new_weight"]
+                new_limit, = orders["new_limit"]
+                self.assertEqual(first.amount, 10_000)
+                self.assertEqual(new_weight.amount, 20_000)
+                self.assertEqual(new_weight.limit, 0.80)
+                self.assertEqual(new_limit.amount, 20_000)
+                self.assertEqual(new_limit.limit, 0.85)
+                for order in (first, new_weight, new_limit):
+                    self.assertEqual(order.status, OrderStatus.CANCELLED)
+
+                direct = context.direct_order
+                self.assertEqual(orders["withdrawn"], [direct])
+                self.assertEqual(len(orders["market"]), 2)
+                self.assertEqual(context.units_after_buy, 10_000)
+                self.assertEqual(orders["after_fill"], [direct])
+                self.assertEqual(context.hold.units, 0)
+                self.assertEqual(context.get_open_orders(context.hold), [direct])
+                self.assertEqual(context._strategy_rebalances, {})
+                self.assertEqual([fill.amount for fill in context._ledger.transaction_history],
+                                 [10_000, -10_000])
+
+    async def test_repeated_rebalances_preserve_a_triggered_stop_limit(self):
+        prices = (100.0, 100.0, 130.0, 116.0)
+        self.rows = [{**row, **dict.fromkeys(("open", "high", "low", "close", "price"), price)}
+                     for row, price in zip(self.rows[:len(prices)], prices)]
+        self.end = self.rows[-1]["date"]
+        for same_bar in (False, True):
+            with self.subTest(same_bar_execution=same_bar):
+                result = await self.simulate(FIXTURES / "meta_rebalance_stop_limit.py",
+                                             same_bar_execution=same_bar)
+                self.assertEqual(result.errors, [])
+                context = result.trading_algorithm
+                first, = context.open_by_call[0]
+                self.assertGreaterEqual(len(context.open_by_call), 3)
+                self.assertTrue(all(orders == [first] for orders in context.open_by_call))
+                fill, = context._ledger.transaction_history
+                self.assertEqual(fill.order_id, first.id)
+                self.assertEqual(fill.dt, self.rows[-1]["date"])
+                self.assertLess(fill.price, 1.10)
+                self.assertEqual(fill.amount, 10_000)
+
+    async def test_a_metastrategy_cannot_run_metastrategies(self):
+        for stop_on_error in (False, True):
+            with self.subTest(stop_on_error=stop_on_error):
+                with self.assertRaisesRegex(ValueError, "Nested metastrategies.*meta_lockstep.py.*hold"):
+                    await self.simulate(FIXTURES / "meta_nested.py", stop_on_error=stop_on_error)
 
     async def test_a_grid_key_the_config_does_not_have_is_refused(self):
         meta = self.temp / "meta_typo.py"
@@ -182,8 +260,61 @@ class MetastrategyTests(unittest.IsolatedAsyncioTestCase):
             "async def initialize(context):\n"
             f"    context.c = await context.strategy({str(FIXTURES / 'hold.py')!r},\n"
             "                                       grid={'wieght': [0.5, 1.0]})\n")
-        with self.assertRaisesRegex(ValueError, "no field wieght"):
+        with self.assertRaisesRegex(ValueError, r"(?s)hold\[wieght=0.5\].*wieght.*Extra inputs"):
             await self.simulate(meta)
+
+    async def test_validates_all_nested_configs_and_labels_before_initializing_children(self):
+        child = self.temp / "child.py"
+        marker = child.with_suffix(".initialized")
+        child.write_text(dedent("""\
+            from pathlib import Path
+            from pydantic import BaseModel, Field
+            from ziplime.config.base_algorithm_config import BaseAlgorithmConfig
+
+            class Risk(BaseModel):
+                limit: float = Field(ge=0, le=1)
+
+            class AlgorithmConfig(BaseAlgorithmConfig):
+                risks: list[Risk]
+                mode: str
+
+            async def initialize(context):
+                Path(__file__).with_suffix(".initialized").touch()
+            """))
+        (self.temp / "config.json").write_text(json.dumps({"risks": [{"limit": 0.25}], "mode": "default"}))
+        (self.temp / "array.json").write_text("[]")
+        cases = [
+            ('config_file="array.json"', "must contain a JSON object"),
+            ('config={"risks": [{"limt": 0.25}], "mode": "default"}', r"risks\.0\.limt"),
+            ('config_file="config.json", grid={"limit": {"path": "risks.0.limt", "values": [0.5]}}',
+             r"risks\.0\.limt"),
+            ('config_file="config.json", grid={"limit": {"path": "risks.0.limit", "values": [0.5, 2.0]}}',
+             r"(?s)child\[limit=2.0\].*risks\.0\.limit"),
+            ('config_file="config.json", grid={"limit": {"path": "risks.0.limit", "values": [0.5, 0.5]}}',
+             "label .* is duplicated"),
+        ]
+        for index, (arguments, message) in enumerate(cases):
+            with self.subTest(arguments=arguments):
+                meta = self.temp / f"meta_invalid_{index}.py"
+                meta.write_text(f'async def initialize(context):\n    await context.strategy("child", {arguments})\n')
+                with self.assertRaisesRegex(ValueError, message):
+                    await self.simulate(meta)
+                self.assertFalse(marker.exists())
+
+        meta = self.temp / "meta_valid.py"
+        meta.write_text(dedent("""\
+            async def initialize(context):
+                context.cluster = await context.strategy(
+                    "child", config_file="config.json", config={"mode": "override"},
+                    grid={"limit": {"path": "risks.0.limit", "values": [0.5, 1.0]}},
+                )
+            """))
+        self.end = self.rows[3]["date"]
+        result = await self.simulate(meta)
+        members = result.trading_algorithm.cluster
+        self.assertEqual([(member.config.mode, member.config.risks[0].limit) for member in members],
+                         [("override", 0.5), ("override", 1.0)])
+        self.assertTrue(marker.exists())
 
 
 if __name__ == "__main__":

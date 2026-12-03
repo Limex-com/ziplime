@@ -1,26 +1,13 @@
-"""The venue a metastrategy trades its strategies on.
+"""Simulated venue for trading strategy units at their NAV."""
 
-A strategy run by a metastrategy is a listing like any other as far as the metastrategy's ledger is
-concerned: it is held in units, each unit is worth the strategy's NAV, and an order for it fills at
-that NAV. So the ledger, the metrics, ``context.portfolio``, leverage and the performance report of
-the metastrategy all work unchanged -- a position in a strategy is a position.
-
-The NAV is ``1 + returns`` of the strategy's own portfolio: it starts at 1.0 and moves with the
-strategy's time-weighted return, so a unit is one unit of currency invested at the start, and
-``order(strategy, 100_000)`` on day one is 100,000 of the strategy.
-"""
 import datetime
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
 
 import polars as pl
 from exchange_calendars import ExchangeCalendar
 
-from ziplime.assets.entities.asset import Asset
-from ziplime.assets.entities.currency import Currency
 from ziplime.assets.entities.exchange_asset import ExchangeAsset
-from ziplime.assets.entities.exchange_info import ExchangeInfo
 from ziplime.constants.period import Period
 from ziplime.domain.account import Account
 from ziplime.domain.portfolio import Portfolio
@@ -36,33 +23,10 @@ from ziplime.gens.domain.trading_clock import TradingClock
 #: The venue name strategy units trade on, and their listings' MIC.
 STRATEGY_VENUE = "STRATEGIES"
 STRATEGY_ACCOUNT = "strategies"
-#: ISO 4217 "no currency": a unit is priced in whatever the metastrategy's book is kept in.
-_NO_CURRENCY = Currency(id=None, isin=None, asset_name="XXX", start_date=None, end_date=None,
-                        first_traded=None, auto_close_date=None)
-_VENUE_INFO = ExchangeInfo(mic=STRATEGY_VENUE, name=STRATEGY_VENUE, canonical_name=STRATEGY_VENUE,
-                           country_code="--")
-
-
-@dataclass(frozen=True)
-class StrategyUnit(Asset):
-    """One unit of a strategy run by a metastrategy."""
-
-
-def strategy_listing(sid: int, label: str) -> ExchangeAsset:
-    """The listing a strategy's units trade as. ``sid`` is negative: no bundle carries it."""
-    unit = StrategyUnit(id=sid, isin=None, asset_name=label, start_date=None, end_date=None,
-                        first_traded=None, auto_close_date=None)
-    return ExchangeAsset(sid=sid, symbol=label, start_date=None, end_date=None, first_traded=None,
-                         auto_close_date=None, external_id=label, exchange=_VENUE_INFO,
-                         asset=unit, quote=_NO_CURRENCY)
-
-
-def is_strategy_listing(asset) -> bool:
-    return isinstance(getattr(asset, "asset", None), StrategyUnit)
 
 
 class StrategyExchange(Exchange):
-    """Fills orders for strategy units at the strategy's NAV, in full, on the bar they execute.
+    """Fills orders in full at the strategy's NAV when their price conditions are met.
 
     No slippage -- the strategy's own fills already paid it -- and no commission unless the
     strategy was given one (``context.strategy(..., commission=PerDollar(0.0005))``): switching
@@ -105,6 +69,9 @@ class StrategyExchange(Exchange):
             for order in list(asset_orders.values()):
                 amount = order.amount - order.filled
                 if not amount:
+                    continue
+                order.check_triggers(price=nav, dt=current_dt)
+                if not order.triggered:
                     continue
                 txn = Transaction(id=uuid.uuid4().hex, asset=asset, amount=amount, dt=current_dt,
                                   price=nav, order_id=order.id, exchange_name=self.name,

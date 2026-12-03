@@ -49,6 +49,12 @@ context.bb = await context.strategy("bollinger",
 | `label` | Its name in results. Default: the file's name, and for cluster members `bollinger[bb_period=20, bb_std=2.0]` |
 | `commission` | A commission model charged when the metastrategy trades units of this strategy, e.g. `PerDollar(0.0005)`. Default: free |
 
+Standalone runs and child strategies both apply `AlgorithmConfig` defaults and require values
+for fields without defaults. In a `context.strategy()` declaration, `config` overrides the
+JSON file's top-level keys, and the grid values apply last. Supply the parent objects or lists
+for nested grid paths in `config_file` or `config`. Metastrategies validate every resulting config,
+including nested fields, and check for duplicate labels before initializing any child in the declaration.
+
 Each strategy runs with the same data, calendar, clock, cost models, execution timing and leverage
 limit as the metastrategy, and a book of its own: cash, positions, orders, ledger, metrics.
 
@@ -103,9 +109,10 @@ means the same thing.
 
 * **A unit is worth the strategy's NAV.** The NAV starts at 1.0, so on the first bar 100,000 units
   are 100,000 of the strategy.
-* **Fills are whole and at the NAV of the bar they execute on.** With `same_bar_execution=False`
-  an order placed on a bar fills at the next bar's NAV, as an order for a listing fills at the next
-  bar's price; with `True`, at this bar's.
+* **Fills use the executing bar's NAV for the entire order.** With `same_bar_execution=False`,
+  an order first becomes eligible on the next bar. With `True`, it can fill on the bar that placed it.
+  Limit, stop, and stop-limit orders use the strategy's NAV to check their price conditions on each
+  eligible bar. A stop-limit order becomes a limit order once its stop is reached.
 * **No slippage**; the strategy's own fills already paid it. No commission unless the strategy was
   declared with one.
 * The position is an ordinary position of the metastrategy, on the `STRATEGIES` venue:
@@ -156,7 +163,8 @@ A strategy runs exactly as it would alone: nothing the metastrategy does changes
 An exception in a strategy is recorded in its result's `errors` and the strategy carries on, as a
 run does; with `stop_on_error=True` the run stops.
 
-A strategy can itself be a metastrategy.
+Only the top-level algorithm can declare strategies. A call to `context.strategy` inside a
+child's `initialize` raises a `ValueError`.
 
 ## What this models, and what it does not
 

@@ -124,7 +124,8 @@ from ziplime.finance.slippage.slippage_model import SlippageModel
 from ziplime.pipeline.loaders.pipeline_loader import PipelineLoader
 from ziplime.pipeline.terms.loadable_term import LoadableTerm
 from ziplime.meta.mixin import StrategiesMixin
-from ziplime.meta.exchange import is_strategy_listing
+from ziplime.meta.strategy_handle import StrategyHandle
+from ziplime.meta.strategy_unit import is_strategy_listing
 from ziplime.trading.algorithm_utils import _named_universe
 from ziplime.trading.algorithm_utils import _as_datetime
 from ziplime.trading.algorithm_utils import _resolves_continuous_future
@@ -1597,7 +1598,7 @@ class TradingAlgorithm(StrategiesMixin, BaseTradingAlgorithm):
         # Strategies run by this one are part of the book: named ones go to their weight in NAV
         # units, unnamed ones are closed, exactly as listings are below.
         if getattr(self, "_strategies", None):
-            weights = await self._rebalance_strategies(weights or {})
+            weights = await self._rebalance_strategies(weights or {}, style=style)
         wanted = {}
         for listing, weight in weights.items():
             if isinstance(listing, ContinuousFuture):
@@ -2201,7 +2202,7 @@ class TradingAlgorithm(StrategiesMixin, BaseTradingAlgorithm):
         """
         # A strategy run by this one (`context.strategy`) is ordered in units of its NAV.
         if (strategy := _ordered_strategy(self, asset)) is not None:
-            return await self._order_strategy(strategy, amount=amount)
+            return await self._order_strategy(strategy, amount=amount, style=style)
         if isinstance(asset, ContinuousFuture):
             raise ValueError(
                 f"Cannot place an order for {asset}: a continuous future is a data specifier, "
@@ -2413,7 +2414,9 @@ class TradingAlgorithm(StrategiesMixin, BaseTradingAlgorithm):
         """
         # A strategy run by this one (`context.strategy`) is ordered in units of its NAV.
         if (strategy := _ordered_strategy(self, asset)) is not None:
-            return await self._order_strategy(strategy, value=value)
+            return await self._order_strategy(
+                strategy, value=value,
+                style=make_execution_style(limit_price=limit_price, stop_price=stop_price, style=style))
         if not self._can_order_asset(asset):
             return None
         exchange = await self.exchange_repository.get_exchange_by_mic(exchange_name) if exchange_name else (
@@ -2722,7 +2725,7 @@ class TradingAlgorithm(StrategiesMixin, BaseTradingAlgorithm):
         """
         # A strategy run by this one (`context.strategy`) is ordered in units of its NAV.
         if (strategy := _ordered_strategy(self, asset)) is not None:
-            return await self._order_strategy(strategy, percent=percent)
+            return await self._order_strategy(strategy, percent=percent, style=style)
         if not self._can_order_asset(asset=asset):
             return None
         exchange = await self.exchange_repository.get_exchange_by_mic(exchange_name) if exchange_name else (
@@ -2824,7 +2827,7 @@ class TradingAlgorithm(StrategiesMixin, BaseTradingAlgorithm):
         """
         # A strategy run by this one (`context.strategy`) is ordered in units of its NAV.
         if (strategy := _ordered_strategy(self, asset)) is not None:
-            return await self._order_strategy(strategy, target=target)
+            return await self._order_strategy(strategy, target=target, style=style)
         if not self._can_order_asset(asset=asset):
             return None
         exchange = await self.exchange_repository.get_exchange_by_mic(exchange_name) if exchange_name else (
@@ -2905,7 +2908,7 @@ class TradingAlgorithm(StrategiesMixin, BaseTradingAlgorithm):
         """
         # A strategy run by this one (`context.strategy`) is ordered in units of its NAV.
         if (strategy := _ordered_strategy(self, asset)) is not None:
-            return await self._order_strategy(strategy, target_value=target)
+            return await self._order_strategy(strategy, target_value=target, style=style)
         if not self._can_order_asset(asset):
             return None
 
@@ -2983,7 +2986,7 @@ class TradingAlgorithm(StrategiesMixin, BaseTradingAlgorithm):
         """
         # A strategy run by this one (`context.strategy`) is ordered in units of its NAV.
         if (strategy := _ordered_strategy(self, asset)) is not None:
-            return await self._order_strategy(strategy, target_percent=target)
+            return await self._order_strategy(strategy, target_percent=target, style=style)
         if not (-1 <= target <= 1):
             raise ValueError("target must be between -1 and 1")
         if not self._can_order_asset(asset):
@@ -3009,14 +3012,13 @@ class TradingAlgorithm(StrategiesMixin, BaseTradingAlgorithm):
         )
 
     @api_method
-    def get_open_orders(self, asset: ExchangeAsset | None = None):
+    def get_open_orders(self, asset: ExchangeAsset | StrategyHandle | None = None):
         """Retrieve all of the current open orders.
 
         Parameters
         ----------
-        asset : Asset
-            If passed and not None, return only the open orders for the given
-            asset instead of all open orders.
+        asset : ExchangeAsset or StrategyHandle, optional
+            Return the open orders for this listing or strategy. Omit for all open orders.
 
         Returns
         -------
@@ -3038,6 +3040,9 @@ class TradingAlgorithm(StrategiesMixin, BaseTradingAlgorithm):
                     if orders:
                         merged.setdefault(listing, []).extend(orders.values())
             return merged
+
+        if isinstance(asset, StrategyHandle):
+            asset = self._strategy_of(asset).asset
 
         open_orders: list[Order] = []
         for exchange_name in self.blotter.open_orders:

@@ -14,8 +14,11 @@
 Run it with run_simulation like any algorithm; each strategy's own result is in
 ``result.strategies``. See docs/backtesting/metastrategies.md.
 """
-from ziplime.meta.exchange import STRATEGY_VENUE, StrategyExchange, StrategyUnit
-from ziplime.meta.handle import Performance, StrategyCluster, StrategyHandle
+from ziplime.exchanges.strategy_exchange import STRATEGY_VENUE, StrategyExchange
+from ziplime.meta.performance import Performance
+from ziplime.meta.strategy_cluster import StrategyCluster
+from ziplime.meta.strategy_handle import StrategyHandle
+from ziplime.meta.strategy_unit import StrategyUnit
 
 __all__ = ["STRATEGY_VENUE", "Performance", "StrategyCluster", "StrategyExchange", "StrategyHandle",
            "StrategyUnit"]

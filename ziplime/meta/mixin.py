@@ -5,31 +5,46 @@ runs -- each with its own book (cash, positions, ledger, metrics) on the same cl
 market data. On every clock event each of them is stepped first and the metastrategy second, so its
 ``handle_data`` reads their state as of this bar, never a bar ahead.
 
-What the metastrategy owns of a strategy is units of it, priced at the strategy's NAV, on a venue of
-their own (see :mod:`ziplime.meta.exchange`). The strategies trade their own capital as if alone --
-nothing the metastrategy does changes what they do -- and the metastrategy's exposure to each is
-``units x NAV``. That is equity-curve trading: allocating between, switching on and off, or picking
-the best of several strategies by how they are doing.
+The metastrategy trades units priced at each strategy's NAV on
+:mod:`ziplime.exchanges.strategy_exchange`. Each strategy trades its own capital independently,
+and the metastrategy's exposure is ``units x NAV``. This lets it allocate across strategies,
+switch them on and off, or pick them by performance.
 """
 import json
 import traceback
 import uuid
 from collections import defaultdict
+from collections.abc import Iterable
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
+from ziplime.assets.entities.exchange_asset import ExchangeAsset
+from ziplime.core.algorithm_file import AlgorithmFile
 from ziplime.errors import BarSimulationError
 from ziplime.exchanges.exchange import Exchange
+from ziplime.exchanges.strategy_exchange import StrategyExchange
 from ziplime.finance.commission.commission_model import CommissionModel
 from ziplime.finance.domain.order import Order
 from ziplime.finance.domain.order_status import OrderStatus
-from ziplime.finance.execution import MarketOrder
-from ziplime.meta.exchange import StrategyExchange, is_strategy_listing, strategy_listing
-from ziplime.meta.handle import StrategyCluster, StrategyHandle
+from ziplime.finance.execution import ExecutionStyle, make_execution_style
+from ziplime.meta.strategy_cluster import StrategyCluster
+from ziplime.meta.strategy_handle import StrategyHandle
+from ziplime.meta.strategy_unit import is_strategy_listing, strategy_listing
 from ziplime.utils.api_support import api_method
 from ziplime.utils.zipline_api import ZiplineAPI
 from ziplime.utils.math_utils import round_if_near_integer
+
+
+@dataclass(frozen=True)
+class _WorkingRebalance:
+    order_id: str
+    weight: float
+    limit: float | None
+    stop: float | None
 
 
 class StrategiesMixin:
@@ -38,7 +53,9 @@ class StrategiesMixin:
     def _init_strategies(self) -> None:
         #: ``{listing sid: handle}`` -- every strategy this one runs, cluster members included.
         self._strategies: dict[int, StrategyHandle] = {}
+        self._strategy_rebalances: dict[ExchangeAsset, _WorkingRebalance] = {}
         self._strategy_venue: StrategyExchange | None = None
+        self._is_child_strategy = False
 
     # -- declaring strategies ------------------------------------------------------------------
 
@@ -50,6 +67,8 @@ class StrategiesMixin:
                        commission: CommissionModel | None = None
                        ) -> StrategyHandle | StrategyCluster:
         """Run another algorithm alongside this one, and trade it as an asset.
+
+        Only the top-level algorithm can declare strategies during ``initialize``.
 
             context.trend = await context.strategy("trend")                  # trend.py, next to this file
             context.mr = await context.strategy("strategies/mean_rev.py", config={"lookback": 20})
@@ -64,6 +83,7 @@ class StrategiesMixin:
             bare name, looked up as ``<name>.py`` and then ``strategies/<name>.py`` beside it.
         config, config_file
             The strategy's ``AlgorithmConfig``: a JSON file, a dict, or both (the dict wins).
+            Every member's config is validated before any child is initialized.
         grid, where
             A parameter cluster -- the sweep file's syntax: each key a field of ``AlgorithmConfig``,
             each value a list, a ``{"from", "to", "step"}`` range or a ``{"path", "values"}`` for
@@ -81,6 +101,9 @@ class StrategiesMixin:
         -------
         StrategyHandle, or StrategyCluster when ``grid`` is given.
         """
+        if self._is_child_strategy:
+            script = Path(self.algorithm.algorithm_file).name
+            raise ValueError(f"Nested metastrategies are forbidden. {script!r} tried to run {name!r}.")
         if self.initialized:
             raise RuntimeError("context.strategy() declares a strategy for the whole run, so it can "
                                "only be called in initialize.")
@@ -89,9 +112,17 @@ class StrategiesMixin:
 
         path = self._resolve_strategy_file(name)
         name = label or path.stem
+        if config is not None and not isinstance(config, dict):
+            raise TypeError(f"config for strategy {name!r} must be a dict.")
         shared = {}
         if config_file is not None:
-            shared = json.loads(self._resolve_beside(config_file).read_text(encoding="utf-8"))
+            config_path = self._resolve_beside(config_file)
+            try:
+                shared = json.loads(config_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid JSON in strategy config {config_path}: {error}") from error
+            if not isinstance(shared, dict):
+                raise ValueError(f"Strategy config {config_path} must contain a JSON object.")
         shared.update(config or {})
 
         if grid:
@@ -100,36 +131,42 @@ class StrategiesMixin:
             from ziplime.sweep.params import GridValue, config_for, config_paths, expand_grid
             spec = TypeAdapter(dict[str, GridValue]).validate_python(grid)
             paths = config_paths(spec)
-            combos = [(combo, config_for(shared, combo, paths)) for combo in expand_grid(spec, where)]
+            configs = ((combo, config_for(shared, combo, paths)) for combo in expand_grid(spec, where))
         elif where:
             raise ValueError("where= filters the combinations of a grid; there is no grid.")
         else:
-            paths, combos = {}, [({}, shared)]
+            configs = [({}, None if config is None and config_file is None else shared)]
+
+        validated = []
+        for combo, combo_config in configs:
+            member_label = name if not grid else (
+                f"{name}[{', '.join(f'{key}={value}' for key, value in combo.items())}]")
+            try:
+                algorithm = AlgorithmFile(str(path), config=combo_config, forbid_extra=True)
+            except ValidationError as error:
+                raise ValueError(f"{path.name}: invalid config for {member_label!r}:\n{error}") from error
+            validated.append((member_label, combo, algorithm))
+        self._check_strategy_labels(member_label for member_label, _, _ in validated)
 
         if capital is None:
             capital = (await self.exchange_repository.get_default_exchange()).get_start_cash_balance()
 
-        members = []
-        for combo, combo_config in combos:
-            member_label = name if not grid else (
-                f"{name}[{', '.join(f'{key}={value}' for key, value in combo.items())}]")
-            if any(handle.label == member_label for handle in self._strategies.values()):
-                raise ValueError(f"Two strategies are both called {member_label!r}; give one a label=.")
-            algorithm = await self._build_strategy(path=path, config=combo_config, capital=capital)
-            if not members:
-                self._check_config_names(path, algorithm.algorithm.config_class,
-                                         names=list(shared) + [p.split(".")[0] for p in paths.values()])
-            sid = -(len(self._strategies) + 1)
-            handle = StrategyHandle(name=name, label=member_label, algorithm=algorithm,
-                                    listing=strategy_listing(sid=sid, label=member_label), owner=self,
-                                    params=combo, capital=capital, commission=commission)
-            self._strategies[sid] = handle
-            members.append(handle)
-
+        children = [(member_label, combo, await self._build_strategy(algorithm, capital))
+                    for member_label, combo, algorithm in validated]
         await self._strategy_exchange()
+        # Another declaration can finish while a child's initialize is awaiting.
+        self._check_strategy_labels(member_label for member_label, _, _ in children)
+        members = {}
+        for index, (member_label, combo, child) in enumerate(children, start=len(self._strategies) + 1):
+            sid = -index
+            members[sid] = StrategyHandle(name=name, label=member_label, algorithm=child,
+                                          listing=strategy_listing(sid=sid, label=member_label), owner=self,
+                                          params=combo, capital=capital, commission=commission)
+        self._strategies.update(members)
+        handles = list(members.values())
         if grid:
-            return StrategyCluster(name=name, members=members, grid=grid)
-        return members[0]
+            return StrategyCluster(name=name, members=handles, grid=grid)
+        return handles[0]
 
     def strategy_results(self) -> dict:
         """``{label: TradingAlgorithmExecutionResult}`` of every strategy run, once the run is over."""
@@ -155,26 +192,15 @@ class StrategiesMixin:
         raise FileNotFoundError(
             f"Strategy {name!r} not found; looked for {', '.join(str(c) for c in candidates)}.")
 
-    @staticmethod
-    def _check_config_names(path: Path, config_class, names: list[str]) -> None:
-        """Fail on a config or grid key the strategy does not have.
+    def _check_strategy_labels(self, labels: Iterable[str]) -> None:
+        seen = {handle.label for handle in self._strategies.values()}
+        for label in labels:
+            if label in seen:
+                raise ValueError(f"Strategy label {label!r} is duplicated. Use distinct labels and grid values.")
+            seen.add(label)
 
-        pydantic ignores unknown fields, so a misspelt grid key would run every combination with
-        the default value and report a cluster of identical strategies as if it were a sweep.
-        """
-        if not names:
-            return
-        if config_class is None:
-            raise ValueError(f"{path.name} defines no AlgorithmConfig class, so config= and grid= "
-                             f"have nothing to set ({', '.join(names)}).")
-        unknown = sorted(set(names) - set(config_class.model_fields))
-        if unknown:
-            raise ValueError(f"{path.name}: {config_class.__name__} has no field "
-                             f"{', '.join(unknown)}. Fields: {', '.join(config_class.model_fields)}.")
-
-    async def _build_strategy(self, path: Path, config: dict, capital: float):
+    async def _build_strategy(self, algorithm: AlgorithmFile, capital: float):
         """One strategy as run_simulation would build it: same data, clock and costs, own book."""
-        from ziplime.core.algorithm_file import AlgorithmFile
         from ziplime.exchanges.repositories.in_memory_exchange_repository import InMemoryExchangeRepository
         from ziplime.exchanges.simulation_exchange import SimulationExchange
         from ziplime.finance.blotter.in_memory_blotter import InMemoryBlotter
@@ -199,7 +225,7 @@ class StrategiesMixin:
         await repository.add_exchange(exchange)
 
         child = type(self)(
-            algorithm=AlgorithmFile(algorithm_file=str(path), config=config),
+            algorithm=algorithm,
             asset_service=self.asset_service,
             exchange_repository=repository,
             metrics_set=deepcopy(self._metrics_set),
@@ -214,6 +240,7 @@ class StrategiesMixin:
             futures_margin_model=deepcopy(self._futures_margin_model),
             intraday_metrics=self.intraday_metrics,
         )
+        child._is_child_strategy = True
         child._ledger.synchronize_exchange_portfolio(portfolio=await exchange.get_portfolio())
         for control in self.account_controls:
             child.register_account_control(control=deepcopy(control))
@@ -274,16 +301,13 @@ class StrategiesMixin:
 
         for handle in self._strategies.values():
             child = handle.context
-            # A strategy may itself be a metastrategy: its own strategies finish first.
-            await child._finish_strategies()
             errors = handle.errors + child._end_of_run_warnings()
             packets = handle.packets + [child.metrics_tracker.handle_simulation_end()]
             perf, risk_report = TradingAlgorithmExecutor()._create_daily_stats(packets)
             handle.result = TradingAlgorithmExecutionResult(
                 trading_algorithm=child, perf=perf, risk_report=risk_report, errors=errors,
                 perf_by_currency=currency_performance(packets=packets),
-                risk_report_by_currency=risk_report.get("risk_report_by_currency", {}),
-                strategies=child.strategy_results())
+                risk_report_by_currency=risk_report.get("risk_report_by_currency", {}))
             handle.packets = []
 
     # -- trading them --------------------------------------------------------------------------
@@ -309,7 +333,8 @@ class StrategiesMixin:
     def _is_strategy_listing(asset) -> bool:
         return is_strategy_listing(asset)
 
-    async def _order_strategy(self, handle: StrategyHandle, *, amount: float | None = None,
+    async def _order_strategy(self, handle: StrategyHandle, *, style: ExecutionStyle | None,
+                              amount: float | None = None,
                               value: float | None = None, percent: float | None = None,
                               target: float | None = None, target_value: float | None = None,
                               target_percent: float | None = None) -> Order | None:
@@ -340,12 +365,42 @@ class StrategiesMixin:
 
         venue = await self._strategy_exchange()
         order = Order(id=uuid.uuid4().hex[:20], dt=self.simulation_dt, asset=handle.asset,
-                      amount=units, filled=0, commission=0.0, execution_style=MarketOrder(),
+                      amount=units, filled=0, commission=0.0,
+                      execution_style=make_execution_style(style=style),
                       status=OrderStatus.OPEN, exchange_name=venue.name,
                       trading_account_id=venue.account_id)
         return self.new_order_submitted(await venue.submit_order(order))
 
-    async def _rebalance_strategies(self, weights: dict) -> dict:
+    async def _rebalance_strategy(self, handle: StrategyHandle, weight: float,
+                                  style: ExecutionStyle) -> None:
+        asset = handle.asset
+        previous = self._strategy_rebalances.get(asset)
+        if previous is not None:
+            working = next(
+                (order for order in self.get_open_orders(asset)
+                 if order.id == previous.order_id and order.open),
+                None,
+            )
+            if working is not None:
+                is_buy = working.open_amount > 0
+                if (
+                    previous.weight == weight
+                    and previous.limit == style.get_limit_price(is_buy=is_buy)
+                    and previous.stop == style.get_stop_price(is_buy=is_buy)
+                ):
+                    return
+                await self.cancel_order(working.id, working.exchange_name)
+            self._strategy_rebalances.pop(asset, None)
+
+        if weight == 0 and not handle.units:
+            return
+        order = await self._order_strategy(handle, target_percent=weight, style=style)
+        if order is not None:
+            self._strategy_rebalances[asset] = _WorkingRebalance(
+                order_id=order.id, weight=weight, limit=order.limit, stop=order.stop,
+            )
+
+    async def _rebalance_strategies(self, weights: dict, style: ExecutionStyle) -> dict:
         """Take the strategies out of ``rebalance``'s weights and trade them; return the rest."""
         listings, named = {}, {}
         for key, weight in weights.items():
@@ -355,9 +410,9 @@ class StrategiesMixin:
             else:
                 named[handle] = weight
         for handle in self._strategies.values():
-            if handle not in named and handle.units:
-                named[handle] = 0.0
+            if handle.units or handle.asset in self._strategy_rebalances:
+                named.setdefault(handle, 0.0)
         # Reductions first, so a same-bar fill frees the cash the increases use.
         for handle, weight in sorted(named.items(), key=lambda item: item[1] - item[0].weight):
-            await self._order_strategy(handle, target_percent=weight)
+            await self._rebalance_strategy(handle, weight, style)
         return listings
