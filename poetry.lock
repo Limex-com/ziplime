@@ -5990,4 +5990,4 @@ options = ["vollib"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.12"
-content-hash = "bb1cd103325d77a45abb33330ae77c6c7e1ca4587433fc111c0d5969be5117cd"
+content-hash = "f7928fc7bce6063f20ed22b5661afad38b5f144ad616f2d0f89d7200efd2e832"
