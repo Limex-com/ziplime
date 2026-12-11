@@ -26,12 +26,14 @@ from ziplime.assets.domain.asset_type import AssetType
 from ziplime.assets.entities.asset_symbol import AssetSymbol
 from ziplime.core.ingest_data import get_asset_service
 from ziplime.core.run_simulation import run_simulation
+from ziplime.data.services.currency_conversion_service import CurrencyConversionService
 from ziplime.exchanges.strategy_exchange import STRATEGY_VENUE
 from ziplime.finance.commission.no_commission import NoCommission
 from ziplime.finance.domain.order_status import OrderStatus
 from ziplime.utils.calendar_utils import get_calendar
 
 from tests.core.test_delisting import CALENDAR, END, PROJECT_ROOT, START, make_bundle
+from tests.finance.currency_fixtures import conversion
 
 FIXTURES = PROJECT_ROOT / "tests" / "fixtures" / "meta"
 
@@ -68,7 +70,8 @@ class MetastrategyTests(unittest.IsolatedAsyncioTestCase):
         self._temp.cleanup()
 
     async def simulate(self, algorithm_file: Path, same_bar_execution: bool = False,
-                       stop_on_error: bool = True):
+                       stop_on_error: bool = True,
+                       currency_conversion: CurrencyConversionService | None = None):
         return await run_simulation(
             start_date=self.start, end_date=self.end, trading_calendar=CALENDAR,
             emission_rate=datetime.timedelta(days=1), total_cash=100_000.0,
@@ -77,6 +80,7 @@ class MetastrategyTests(unittest.IsolatedAsyncioTestCase):
             stop_on_error=stop_on_error, asset_service=self.asset_service,
             equity_commission=NoCommission(), max_leverage=1.0,
             same_bar_execution=same_bar_execution, price_used_in_order_execution="close",
+            currency_conversion=currency_conversion,
             print_algo=False)
 
     async def test_a_strategy_runs_exactly_as_it_would_alone(self):
@@ -101,6 +105,45 @@ class MetastrategyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(context.lag), self.sessions)
                 self.assertEqual(set(context.lag), {0})
 
+    async def test_children_inherit_currency_conversion_for_order_valuations(self):
+        self.rows = [{**row, **dict.fromkeys(("open", "high", "low", "close", "price"), 100.0)}
+                     for row in self.rows[:3]]
+        self.end = self.rows[-1]["date"]
+        converter = conversion(stamps=[row["date"] for row in self.rows], rates=[2.0, 4.0, 5.0])
+        child = self.temp / "currency_child.py"
+        child.write_text(dedent("""\
+            from ziplime.finance.execution import MarketOrder
+
+            async def initialize(context):
+                context.asset = await context.symbol("JNJ", mic="XNYS")
+                context.order_to_value = None
+                context.valuations = []
+
+            async def handle_data(context, data):
+                if context.order_to_value is None:
+                    context.order_to_value = await context.order(context.asset, 10, style=MarketOrder())
+                valued = await context.value_orders([context.order_to_value], currency="EUR")
+                monetary = valued.orders[0].monetary
+                context.valuations.append((monetary.native_value, monetary.value))
+            """))
+        meta = self.temp / "currency_meta.py"
+        meta.write_text(dedent("""\
+            async def initialize(context):
+                context.child = await context.strategy("currency_child")
+            """))
+
+        alone = await self.simulate(child, currency_conversion=converter)
+        embedded = await self.simulate(meta, currency_conversion=converter)
+        inside = embedded.trading_algorithm.child.context
+        self.assertEqual(alone.errors, [])
+        self.assertEqual(embedded.errors, [])
+        self.assertEqual(embedded.strategies["currency_child"].errors, [])
+        self.assertIs(inside.currency_conversion, converter)
+        self.assertIsNone(inside.currency_reporting)
+        # Ten $100 shares, converted using each bar's USD-to-EUR rate.
+        np.testing.assert_allclose(inside.valuations, [(1000.0, 500.0), (1000.0, 250.0), (1000.0, 200.0)])
+        np.testing.assert_allclose(inside.valuations, alone.trading_algorithm.valuations)
+
     async def test_the_book_is_units_times_nav_and_follows_the_strategy(self):
         result = await self.simulate(FIXTURES / "meta_lockstep.py")
         context = result.trading_algorithm
@@ -117,6 +160,46 @@ class MetastrategyTests(unittest.IsolatedAsyncioTestCase):
         strategy_returns = result.strategies["hold"].perf["returns"].to_numpy()[3:]
         np.testing.assert_allclose(meta_returns, strategy_returns, atol=2e-4)
         self.assertGreater(held.weight, 0.98)
+
+    async def test_post_fill_nav_marks_all_assets_before_the_parent_trades(self):
+        self.end = self.rows[2]["date"]
+        prices = {"JNJ": 100.0, "KO": 50.0}
+        self.rows = [{**row, **dict.fromkeys(("open", "high", "low", "close", "price"),
+                                           prices[row["symbol"]])}
+                     for row in self.rows if row["date"] <= self.end]
+        # Default slippage is 0.05%: the two buys lose $10 and $7.50 at market marks.
+        expected_value = 100_000.0 - 17.50
+        expected_nav = expected_value / 100_000.0
+        for same_bar in (False, True):
+            with self.subTest(same_bar_execution=same_bar):
+                result = await self.simulate(FIXTURES / "meta_fill_nav.py",
+                                             same_bar_execution=same_bar)
+                self.assertEqual(result.errors, [])
+                self.assertEqual(result.strategies["hold_two_assets"].errors, [])
+                context = result.trading_algorithm
+                first_fill_bar = 0 if same_bar else 1
+                self.assertEqual(len(context.observed), 3)
+                if not same_bar:
+                    self.assertEqual(context.observed[0], (1.0, 100_000.0, 0))
+                for nav, value, position_count in context.observed[first_fill_bar:]:
+                    self.assertEqual(position_count, 2)
+                    self.assertAlmostEqual(value, expected_value)
+                    self.assertAlmostEqual(nav, expected_nav)
+
+                child = context.child.context
+                fills = {fill.asset.symbol: fill for fill in child._ledger.transaction_history}
+                self.assertEqual(set(fills), {"JNJ", "KO"})
+                for symbol, amount in (("JNJ", 200), ("KO", 300)):
+                    self.assertEqual(fills[symbol].amount, amount)
+                    self.assertAlmostEqual(fills[symbol].price, prices[symbol] * 1.0005)
+                self.assertAlmostEqual(child.portfolio.cash, 64_982.50)
+
+                parent_fill, = context._ledger.transaction_history
+                self.assertEqual(parent_fill.amount, 10_000)
+                self.assertEqual(parent_fill.dt, self.rows[first_fill_bar]["date"])
+                self.assertAlmostEqual(parent_fill.price, expected_nav)
+                self.assertAlmostEqual(context.portfolio.cash, 90_001.75)
+                self.assertAlmostEqual(context.portfolio.portfolio_value, 100_000.0)
 
     async def test_the_syntax_of_the_design_runs(self):
         result = await self.simulate(FIXTURES / "meta_sharpe_switch.py")
@@ -246,7 +329,9 @@ class MetastrategyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(fill.order_id, first.id)
                 self.assertEqual(fill.dt, self.rows[-1]["date"])
                 self.assertLess(fill.price, 1.10)
-                self.assertEqual(fill.amount, 10_000)
+                # Same-bar sizing already includes the child's $25 fill slippage:
+                # floor($10,000 / 0.99975) units, preserved while the order waits.
+                self.assertEqual(fill.amount, 10_002 if same_bar else 10_000)
 
     async def test_a_metastrategy_cannot_run_metastrategies(self):
         for stop_on_error in (False, True):

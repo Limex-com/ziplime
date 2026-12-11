@@ -16,7 +16,6 @@ import uuid
 from collections import defaultdict
 from collections.abc import Iterable
 from copy import deepcopy
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,17 +33,12 @@ from ziplime.finance.execution import ExecutionStyle, make_execution_style
 from ziplime.meta.strategy_cluster import StrategyCluster
 from ziplime.meta.strategy_handle import StrategyHandle
 from ziplime.meta.strategy_unit import is_strategy_listing, strategy_listing
+from ziplime.trading.enums.simulation_event import SimulationEvent
 from ziplime.utils.api_support import api_method
 from ziplime.utils.zipline_api import ZiplineAPI
 from ziplime.utils.math_utils import round_if_near_integer
+from ziplime.meta.domain.working_rebalance import WorkingRebalance
 
-
-@dataclass(frozen=True)
-class _WorkingRebalance:
-    order_id: str
-    weight: float
-    limit: float | None
-    stop: float | None
 
 
 class StrategiesMixin:
@@ -53,7 +47,7 @@ class StrategiesMixin:
     def _init_strategies(self) -> None:
         #: ``{listing sid: handle}`` -- every strategy this one runs, cluster members included.
         self._strategies: dict[int, StrategyHandle] = {}
-        self._strategy_rebalances: dict[ExchangeAsset, _WorkingRebalance] = {}
+        self._strategy_rebalances: dict[ExchangeAsset, WorkingRebalance] = {}
         self._strategy_venue: StrategyExchange | None = None
         self._is_child_strategy = False
 
@@ -239,6 +233,7 @@ class StrategiesMixin:
             same_bar_execution=self.same_bar_execution,
             futures_margin_model=deepcopy(self._futures_margin_model),
             intraday_metrics=self.intraday_metrics,
+            currency_conversion=self.currency_conversion,
         )
         child._is_child_strategy = True
         child._ledger.synchronize_exchange_portfolio(portfolio=await exchange.get_portfolio())
@@ -279,8 +274,11 @@ class StrategiesMixin:
                 with ZiplineAPI(child):
                     async for packet in child.process_event(dt=dt, action=action):
                         handle.packets.append(packet)
-                    # Same-bar fills land after its handle_data and are not in its portfolio until
-                    # the next refresh; its NAV has to include them before anyone reads it.
+                    # Fills can leave positions marked at execution prices, including slippage.
+                    # Bypass the timestamp cache to mark them at market before exposing NAV.
+                    if action == SimulationEvent.BAR:
+                        await child.sync_last_sale_prices_to_ledger(
+                            dt=dt, handle_non_market_minutes=False)
                     await child._ledger.update_portfolio()
                     child._ledger.update_account()
             except Exception as error:
@@ -396,7 +394,7 @@ class StrategiesMixin:
             return
         order = await self._order_strategy(handle, target_percent=weight, style=style)
         if order is not None:
-            self._strategy_rebalances[asset] = _WorkingRebalance(
+            self._strategy_rebalances[asset] = WorkingRebalance(
                 order_id=order.id, weight=weight, limit=order.limit, stop=order.stop,
             )
 
