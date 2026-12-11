@@ -10,7 +10,8 @@ from ziplime.config.base_algorithm_config import BaseAlgorithmConfig
 class AlgorithmFile:
 
     def __init__(self, algorithm_file: str, algorithm_config_file: str | None = None,
-                 logger: logging.Logger = structlog.get_logger(__name__)) -> None:
+                 logger: logging.Logger = structlog.get_logger(__name__),
+                 config: dict | None = None, *, forbid_extra: bool = False) -> None:
         """
         Initializes the algorithm environment by loading the specified algorithm script and its optional
         configuration file. The module is dynamically imported and expected functions are retrieved
@@ -19,6 +20,10 @@ class AlgorithmFile:
         Args:
             algorithm_file (str): Path to the file containing the algorithm script to be executed.
             algorithm_config_file (str | None): Path to the configuration file for the algorithm, optional.
+            config (dict | None): The configuration itself, validated by the script's config class --
+                what a metastrategy passes for each strategy it runs (``context.strategy``), one
+                dict per combination of a parameter grid. Takes the place of the file.
+            forbid_extra (bool): Reject undeclared fields in the configuration and its nested models.
 
         Raises:
             Exception: If the specified module cannot be found or loaded.
@@ -59,6 +64,8 @@ class AlgorithmFile:
 
         with open(algorithm_file, "r", encoding="utf-8") as f:
             self.algorithm_text = f.read()
+        #: Where the script is: a metastrategy finds the strategies it names next to it.
+        self.algorithm_file = algorithm_file
 
         module_name = "ziplime.ziplime_algorithm"  # TODO: check if we need to modify this
         spec = importlib.util.spec_from_file_location(module_name, algorithm_file)
@@ -84,25 +91,18 @@ class AlgorithmFile:
         self.warmup = int(module.__dict__.get("WARMUP", 0) or 0)
         # Optional analyze function, gets called after run
         self.analyze = module.__dict__.get("analyze", noop)
-        custom_config_class = None
-        for name, obj in module.__dict__.items():
-            # Check if it's a class
-            if isinstance(obj, type):
-                # Check if it's a subclass of base_class but not base_class itself
-                if issubclass(obj, BaseAlgorithmConfig) and obj != BaseAlgorithmConfig:
-                    custom_config_class = obj
-                    break
-        if algorithm_config_file is None or custom_config_class is None:
-            custom_config_class = BaseAlgorithmConfig
-        if algorithm_config_file is None and custom_config_class is not None:
+        self.config_class = next((obj for obj in module.__dict__.values()
+                                  if isinstance(obj, type) and obj is not BaseAlgorithmConfig
+                                  and issubclass(obj, BaseAlgorithmConfig)), None)
+        config_class = self.config_class or BaseAlgorithmConfig
+        extra = "forbid" if forbid_extra else None
+        if self.config_class is not None and config is None and algorithm_config_file is None:
             self._logger.warning(
-                "Algorithm config file is not specified but custom config class is provided. "
-                "Configuration file won't be loaded."
+                f"No config or config file was provided for {algorithm_file}. "
+                f"Using {config_class.__name__} defaults where available."
             )
-        if algorithm_config_file is not None:
+        if config is None and algorithm_config_file is not None:
             with open(algorithm_config_file, "r", encoding="utf-8") as f:
-                config = custom_config_class.model_validate_json(f.read())
+                self.config = config_class.model_validate_json(f.read(), extra=extra)
         else:
-            config = custom_config_class.model_validate({})
-
-        self.config = config
+            self.config = config_class.model_validate({} if config is None else config, extra=extra)
